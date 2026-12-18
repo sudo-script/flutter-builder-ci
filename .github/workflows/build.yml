@@ -1,4 +1,5 @@
 name: Build React APK
+run-name: Bovini build ${{ inputs.build_id }}
 on:
   workflow_dispatch:
     inputs:
@@ -13,11 +14,26 @@ on:
       app_name:
         required: false
         default: 'My App'
+      device_check:
+        description: 'Check the APK on an Android emulator'
+        required: false
+        default: 'true'
+      release:
+        description: 'Sign a release bundle and APK with the app key in android-signing/'
+        required: false
+        default: 'false'
+
+permissions:
+  contents: read
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      BUILD_TOOLS: '36.0.0'
+    outputs:
+      device: ${{ steps.device-kit.outputs.device }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -25,32 +41,33 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          # Capacitor 8's command line needs Node 22 or newer.
+          node-version: '22'
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          # Capacitor 7 and later build with Java 21.
+          java-version: '21'
 
       - uses: android-actions/setup-android@v3
         with:
           # v3 still installs the legacy SDK package "tools" by default.
           # Google removed it, so sdkmanager exits 1 with
           # "Failed to find package 'tools'" and the APK build never starts.
-          # Capacitor 6 compiles against Android 34.
-          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+          # Capacitor 8 compiles against and targets Android 16 (API 36).
+          packages: 'platform-tools platforms;android-36 build-tools;36.0.0'
 
       # ── CACHES ──────────────────────────────────────────────────
       # Runners are ephemeral, but Actions restores these into the
-      # fresh VM at the start of each run. The first build populates
-      # them (~6–9 min); later builds land around 3–5 min because npm
-      # and Gradle dependencies come back from cache.
+      # fresh VM at the start of each run. The run's ref is the default
+      # branch, so every build can read what an earlier one saved.
 
       - name: Cache npm
         uses: actions/cache@v4
         with:
           path: ~/.npm
-          key: npm-${{ runner.os }}-${{ hashFiles('**/package.json') }}
+          key: npm-${{ runner.os }}-${{ hashFiles('**/package-lock.json', '**/package.json') }}
           restore-keys: |
             npm-${{ runner.os }}-
 
@@ -64,8 +81,44 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
+      # ── ONE SIGNING KEY FOR EVERY BUILD ─────────────────────────
+      # Android installs an update only when it is signed with the same
+      # key as the app on the phone. A fresh runner would make a new
+      # debug key each time, so every APK would be refused over the last.
+
+      - name: Use the signing key from the repository secret
+        id: signing
+        env:
+          BOVINI_DEBUG_KEYSTORE: ${{ secrets.BOVINI_DEBUG_KEYSTORE }}
+        run: |
+          mkdir -p ~/.android
+          if [ -n "$BOVINI_DEBUG_KEYSTORE" ]; then
+            printf '%s' "$BOVINI_DEBUG_KEYSTORE" | base64 -d > ~/.android/debug.keystore
+            echo "source=secret" >> "$GITHUB_OUTPUT"
+          else
+            echo "source=cache" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Keep the signing key between builds
+        id: signing-cache
+        if: steps.signing.outputs.source != 'secret'
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: bovini-debug-keystore-v1
+
+      - name: Create the signing key on the first build
+        id: signing-new
+        if: steps.signing.outputs.source != 'secret' && steps.signing-cache.outputs.cache-hit != 'true'
+        run: |
+          keytool -genkeypair -noprompt -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          echo "source=new" >> "$GITHUB_OUTPUT"
+
+      # ── BUILD ───────────────────────────────────────────────────
+
       - name: Install dependencies
-        run: npm install --no-audit --no-fund
+        run: |
+          if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 
       - name: Build web bundle
         run: npm run build
@@ -73,14 +126,48 @@ jobs:
       - name: Add Android platform
         run: npx cap add android
 
-      - name: Apply app icon, name, and version
+      - name: Apply app icon, name, version and permissions
         run: node scripts/apply-android-resources.mjs
 
       - name: Sync web assets into Android
         run: npx cap sync android
 
       - name: Assemble debug APK
-        run: cd android && chmod +x ./gradlew && ./gradlew assembleDebug --no-daemon
+        working-directory: android
+        run: chmod +x ./gradlew && ./gradlew assembleDebug --no-daemon --stacktrace
+
+      # ── RELEASE: SIGNED WITH THE APP'S OWN KEY ──────────────────
+      # As Android Studio's "Generate Signed Bundle / APK" does: Gradle
+      # signs with the injected signing properties. The key arrives
+      # wrapped for this build (android-signing/release.enc) and only
+      # this repository's BOVINI_SIGNING_WRAP_KEY secret unwraps it.
+      # The debug APK above stays for the emulator check: a release
+      # build's WebView cannot be inspected.
+
+      - name: Unwrap the app's signing key
+        if: inputs.release == 'true'
+        env:
+          WRAP_KEY: ${{ secrets.BOVINI_SIGNING_WRAP_KEY }}
+        run: node scripts/bovini-release-key.mjs android-signing/release.enc "$RUNNER_TEMP/release.p12" "${{ github.event.inputs.build_id }}"
+
+      - name: Assemble the signed release bundle and APK
+        if: inputs.release == 'true'
+        working-directory: android
+        run: ./gradlew bundleRelease assembleRelease --no-daemon --stacktrace -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.p12" -Pandroid.injected.signing.store.password="$RELEASE_STORE_PASSWORD" -Pandroid.injected.signing.key.alias="$RELEASE_KEY_ALIAS" -Pandroid.injected.signing.key.password="$RELEASE_STORE_PASSWORD"
+
+      - name: Forget the signing key
+        if: always() && inputs.release == 'true'
+        run: rm -f "$RUNNER_TEMP/release.p12"
+
+      - name: Check what the APK carries
+        env:
+          KEY_SOURCE: ${{ inputs.release == 'true' && 'project' || steps.signing-new.outputs.source || steps.signing.outputs.source }}
+          KIND: ${{ inputs.release == 'true' && 'release' || 'debug' }}
+        run: |
+          apk="android/app/build/outputs/apk/$KIND/app-$KIND.apk"
+          if [ -f scripts/bovini-apk-check.mjs ]; then
+            node scripts/bovini-apk-check.mjs --project . --apk "$apk" --aapt "$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt" --report "android/app/build/outputs/apk/$KIND/bovini-build.json" --key-source "$KEY_SOURCE"
+          fi
 
       - name: List APK output
         run: find android/app/build/outputs -name '*.apk' | sort
@@ -88,9 +175,71 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.build_id }}
-          path: android/app/build/outputs/apk/debug/
+          path: android/app/build/outputs/apk/${{ inputs.release == 'true' && 'release' || 'debug' }}/
           retention-days: 7
           if-no-files-found: error
+
+      - name: Upload the release bundle (AAB) for Google Play
+        if: inputs.release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aab-${{ github.event.inputs.build_id }}
+          path: android/app/build/outputs/bundle/release/
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload the debug APK for the emulator check
+        if: inputs.release == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-apk-${{ github.event.inputs.build_id }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 1
+          if-no-files-found: error
+
+      # The device check and the app's environment model, for the emulator
+      # job: it runs after the server has taken the APK and removed this
+      # build's branch, so it gets them from here, not from a checkout.
+      - name: Keep the device check for the emulator job
+        id: device-kit
+        if: inputs.device_check != 'false'
+        run: |
+          if [ -f scripts/bovini-device-check.mjs ]; then
+            mkdir -p "$RUNNER_TEMP/device-kit/scripts"
+            cp scripts/bovini-device-check.mjs "$RUNNER_TEMP/device-kit/scripts/"
+            if [ -f scripts/bovini-device-model.json ]; then cp scripts/bovini-device-model.json "$RUNNER_TEMP/device-kit/scripts/"; fi
+            cp capacitor.config.json "$RUNNER_TEMP/device-kit/"
+            echo "device=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload the device check
+        if: steps.device-kit.outputs.device == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-kit-${{ github.event.inputs.build_id }}
+          path: ${{ runner.temp }}/device-kit/
+          retention-days: 1
+          if-no-files-found: error
+
+      # ── LINT ────────────────────────────────────────────────────
+      # What Android Studio flags while you type (missing permissions,
+      # exported components, accessibility): reported, never fatal.
+
+      - name: Lint the Android project
+        id: lint
+        continue-on-error: true
+        timeout-minutes: 10
+        working-directory: android
+        run: ./gradlew lintDebug --no-daemon
+
+      - name: Upload the lint report
+        if: always() && steps.lint.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: lint-${{ github.event.inputs.build_id }}
+          path: android/app/build/reports/lint-results-debug.xml
+          retention-days: 7
+          if-no-files-found: ignore
 
       - name: Upload generated source on failure
         if: failure()
@@ -99,3 +248,59 @@ jobs:
           name: generated-src-${{ github.event.inputs.build_id }}
           path: src/
           retention-days: 3
+
+  # ── THE APK ON ANDROID ────────────────────────────────────────
+  # The APK installed on an Android 35 emulator as a person gets it and
+  # used the way a person does (scripts/bovini-device-check.mjs): real
+  # touches and keyboard, permission dialogs, Back, Home, rotation, Android
+  # closing the app, the network and permissions switched off, TalkBack,
+  # a larger font. It never holds the APK back: the server hands the APK
+  # over as soon as build-apk is done and reads this report when it lands.
+  device-check:
+    needs: build-apk
+    # Only for a project that carries the check (older projects build as before).
+    if: ${{ inputs.device_check != 'false' && needs.build-apk.outputs.device == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: device-kit-${{ github.event.inputs.build_id }}
+          path: .
+
+      - uses: actions/download-artifact@v4
+        with:
+          # A release build's own APK cannot be inspected: its debug twin is checked.
+          name: ${{ inputs.release == 'true' && format('device-apk-{0}', github.event.inputs.build_id) || format('apk-{0}', github.event.inputs.build_id) }}
+          path: apk
+
+      - name: Let the emulator use KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Use the APK on Android
+        timeout-minutes: 25
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back emulated
+          script: node scripts/bovini-device-check.mjs --apk apk/app-debug.apk --project . --model scripts/bovini-device-model.json --report device/device-report.json
+
+      - name: Upload the device report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-${{ github.event.inputs.build_id }}
+          path: device/
+          retention-days: 7
+          if-no-files-found: ignore
